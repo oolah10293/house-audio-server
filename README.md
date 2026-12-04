@@ -1,8 +1,18 @@
 # House Audio Server
 
+## What is actually running
+
+This is the place to look for what is on the hardware. Update it only after the owner reports an install. Listening results belong here only when the owner reports them. Assistant rules: [AGENTS.md](AGENTS.md).
+
+- **Pi server:** House Music **0.14.8**, commit `c6e80dba`, installed by the owner on 2026-11-24 with `install-cd.sh`. The installer reported `Installed House Music 0.14.8; browser, service and session policy verified.` Rollback backup: `/var/backups/house-audio-server/pre-cd-20261124-191639-1152457`. The paused-or-idle CD-eject behavior in that install is not accepted in the room yet. Record: [docs/RELEASE_0.14.8.md](docs/RELEASE_0.14.8.md).
+- **Server source on `main`:** version label is still 0.14.8, and `main` also contains commit `9221f60d` (PR #31, clear a finished library queue). That commit is not installed. The Pi is still the 2026-11-24 install above. Record: the 2026-11-25 checkpoint below and [docs/SESSION_BEHAVIOR.md](docs/SESSION_BEHAVIOR.md).
+- **CD gateway on the Pi:** restarted by that same install. The v0.14.8 release did not change gateway source. The owner report does not quote a gateway file hash. Exact on-Pi gateway hash: **unknown, owner to confirm.** Record: [docs/RELEASE_0.14.8.md](docs/RELEASE_0.14.8.md).
+- **Lite-On CD player firmware:** **unknown which build is on the player today, owner to confirm.** The last hashed install record in this repo is Lite-On **3.3**, OTA, compiled `8fe9715801497399eafacd8331a9ccf1ee1e15b4`, MD5 `0e0e4da19597308057924aaf8a65d770` ([docs/CD_AUTO_TAKEOVER.md](docs/CD_AUTO_TAKEOVER.md)). Later notes in that file call 3.4 the firmware then in use, and [docs/MAIN_BASELINE_2026-11-20.md](docs/MAIN_BASELINE_2026-11-20.md) says the sibling repo holds a hardware-confirmed 3.4 sketch compiled `f7741b4c9faf160e84c8ca9fb5dde6da7989d59c`. Those lines are not an owner report that 3.4 is the image in the player now. The 0.14.8 server install did not flash firmware.
+- **Renderer firmware, MPD, Snapserver, phone apps, saved default folder:** the 0.14.8 install does not replace MPD or Snapserver, does not flash speakers, and does not change saved settings. Exact versions and the saved folder today: **unknown, owner to confirm.** Record: [docs/RELEASE_0.14.8.md](docs/RELEASE_0.14.8.md).
+
 ## Authoritative development baseline — main
 
-Current integrated source is **0.14.8**, including the CD gateway, automatic CD takeover, the confirmed-eject restoration fix, retention/restore, the browser controller and per-subwoofer fallback. Start new development from `main`. See [main baseline consolidation](docs/MAIN_BASELINE_2026-11-20.md) and [CD behavior](docs/CD_AUTO_TAKEOVER.md). Source consolidation does not establish the exact live Pi file hashes or authorize a new installation. Older release descriptions below are historical.
+The version label on `main` is **0.14.8**, including the CD gateway, automatic CD takeover, the confirmed-eject restoration fix, retention/restore, the browser controller and per-subwoofer fallback. Start new development from `main`. See [main baseline consolidation](docs/MAIN_BASELINE_2026-11-20.md) and [CD behavior](docs/CD_AUTO_TAKEOVER.md). Source consolidation does not establish the exact live Pi file hashes or authorize a new installation. Older release descriptions below are historical. What is installed is the block above.
 
 **2026-11-25 source correction (merged, not installed):** [PR #31](https://github.com/oolah10293/house-audio-server/pull/31), merged as [9221f60d](https://github.com/oolah10293/house-audio-server/commit/9221f60d4f88323d8f1f7bba2a6e31ffd0f13d0a), fixes the observed stale MPD queue after completed session shutdown: clear only after a completed final-track drain or when the final session participant leaves an already-paused library session. Keep the queue during active playback, retained Pause, and unfinished drain. The owner authorized this scoped server change; [CI run 45653084004](https://github.com/oolah10293/house-audio-server/actions/runs/45653084004) passed **239 Python tests** plus syntax, installer and browser checks. This code is **not installed on the Pi**; existing v0.14.8 continues running, and we are holding a new Pi installation while further hardware checks proceed. No firmware, gateway, or ADC changes. See [session behavior](docs/SESSION_BEHAVIOR.md).
 
@@ -59,7 +69,7 @@ deployment. Android release/acceptance details remain in
 renderer details remain in
 [house-audio-esp32](https://github.com/oolah10293/house-audio-esp32).
 
-**Current Android apps, 2026-10-01:** separate, completely independent **SMB Music v0.5.0** and **House Music v0.1.0**. No automatic/manual handoff, shared queue/song/position, SMB-triggered HOUSE queue reset, or cross-app coordination. SMB Music keeps standalone playback; House Music controls/renders only the Pi session. Both independent implementations are now in the Android repository; exact build/artifact and pending device-test status are recorded in its [SMB release](https://github.com/oolah10293/smb-music-player/blob/main/docs/RELEASE_0.5.0.md) and [House release](https://github.com/oolah10293/smb-music-player/blob/main/house-app/docs/RELEASE_0.1.0.md). That October 1 app split did not change the HOUSE architecture; the server has since advanced to the deployed v0.12.0 source captured here.
+**Current Android apps, 2026-10-01:** separate, completely independent **SMB Music v0.5.0** and **House Music v0.1.0**. No automatic/manual handoff, shared queue/song/position, SMB-triggered HOUSE queue reset, or cross-app coordination. SMB Music keeps standalone playback; House Music controls/renders only the Pi session. Both independent implementations are now in the Android repository; exact build/artifact and pending device-test status are recorded in its [SMB release](https://github.com/oolah10293/smb-music-player/blob/main/docs/RELEASE_0.5.0.md) and [House release](https://github.com/oolah10293/smb-music-player/blob/main/house-app/docs/RELEASE_0.1.0.md). That October 1 app split did not change the HOUSE architecture. The server snapshot recorded with it was the then-deployed v0.12.0 source in [DEPLOYED_0.12.0.md](docs/DEPLOYED_0.12.0.md). What is installed now is the block at the top of this file.
 
 ## Agreed playback and session behavior
 
@@ -77,8 +87,7 @@ The important session distinctions are:
 
 **Current requirements and implementation status:** the 2026-10-01 independent-app decision in [SESSION_BEHAVIOR §8](docs/SESSION_BEHAVIOR.md) supersedes the former active-SMB return-home requirement. The former v0.9.0 handoff API is absent from the v0.12.0 source baseline; independent apps must not call it. The historical diagnostics recorder is also absent; both sets of old endpoints return 404, as checked by the current HTTP tests. Existing single-HOUSE authority, passive startup, pause/retention, and final-node rules remain in force. Bluetooth automation is retained; House Music v0.1.1 implements manual mute/unmute for outputs including a headphone jack, pending phone acceptance as tracked in the [Android roadmap](https://github.com/oolah10293/smb-music-player/blob/main/docs/ROADMAP.md). Regression evidence and checks live in [HOUSE_VALIDATION.md](https://github.com/oolah10293/smb-music-player/blob/main/docs/HOUSE_VALIDATION.md). Dated release sections below describe their historical implementations.
 
-The browser interface is implemented in the v0.14.1
-source at `/` (also `/house`) on the existing server's port 8787.
+The browser on the Pi is the copy from the 2026-11-24 v0.14.8 install in the block at the top of this file. The installer reported those browser files verified. Room acceptance of later page changes is still for the owner to report. The v0.14.1 description follows. The browser interface from that release is at `/` (also `/house`) on the server's port 8787.
 Its three assets are `web/house.html`, `web/house.css`, and `web/house.js`.
 The page browses folder-first, controls transport and playlists, sorts and
 selects existing queue entries, manages radio stations and Resume Playlist,
@@ -86,7 +95,7 @@ changes the passive default folder, and shows read-only speaker status.
 It shares the same Pi control/session service as Android and Windows, not a
 separate player. Browser audio rendering is not required. The phone app and
 subwoofer settings web page remain independent and unchanged.
-Deployment and device/browser acceptance are pending. Detailed contract and
+At the v0.14.1 release, deployment and device/browser acceptance were still pending. Detailed contract and
 installation notes are in [docs/API.md](docs/API.md) and
 [docs/RELEASE_0.14.1.md](docs/RELEASE_0.14.1.md).
 
@@ -126,7 +135,7 @@ The proof server is the first usable version of the real server, not a disposabl
 
 - **MPD** — owns the one playback session: queue, current track, transport state, seek position, shuffle, and folder-derived playlist state.
 - **Snapserver** — distributes timestamped/buffered synchronized audio to renderers.
-- **house-audio-server** — implemented thin control/session layer around the permanent stack. It exposes HOUSE-mode state/control, renderer presence, passive-radio session policy, and diagnostics without reimplementing decoding or synchronization. Home presence does not require a separate discovery protocol; clients can identify the LAN by a bound MPD probe.
+- **house-audio-server** — implemented thin control/session layer around the permanent stack. It exposes HOUSE-mode state/control, renderer presence, and passive-radio session policy without reimplementing decoding or synchronization. The old `GET /diagnostics` recorder is not in the current source. Home presence does not require a separate discovery protocol; clients can identify the LAN by a bound MPD probe.
 - **Samba** — continues serving the same files to existing standalone clients and is not replaced by this project.
 
 The proven audio path is:
@@ -231,6 +240,8 @@ When an output powers up during an existing song, it joins the song at the **cur
 
 ## Build strategy: proof becomes production
 
+This checklist is the early build order. Later releases went past these steps. What is on the Pi now is the block at the top of this file.
+
 Do not create a temporary proof server that is later abandoned. Build the permanent Pi stack incrementally:
 
 1. **DONE** — Configure MPD to use `/mnt/sharedrive/John/Shared Music` directly.
@@ -244,7 +255,7 @@ Do not create a temporary proof server that is later abandoned. Build the perman
 9. **IN PROGRESS HOUSE server contract** — persisted runtime default-folder selection is field-proven. Controller-presence/output-state policy is deployed; initial Pi baseline validation is good, while physical muted-controller pause/resume testing remains pending. v0.8.1 fresh-idle restart behavior is field-proven for an already-present passive S3. Cross-session shuffle persistence is no longer desired.
 10. Integrate Android and Windows HOUSE-mode control and the accepted browser controller.
 11. **DONE** — two independent ESP32/PCM5102A renderers have passed the real audible synchronization test.
-12. **IN PROGRESS reliability work** — diagnose occasional few-second single-node audio dropouts using the v0.6.0 unattended diagnostics recorder.
+12. **IN PROGRESS reliability work** — occasional few-second single-node audio dropouts are still an open listening problem. Track them in [house-audio-esp32 Issue #3](https://github.com/oolah10293/house-audio-esp32/issues/3). The v0.6.0 `/diagnostics` recorder described later in this file is not in the current source.
 
 Every successful step remains part of the final installation.
 
@@ -267,7 +278,7 @@ Implemented write endpoints:
 - `POST /queue/clear`
 - `POST /queue/replace` — accepts an ordered list of relative library paths, start index, optional start position, and play flag.
 - `POST /queue/reorder` — v0.8.2: guarded ID/revision-based reordering that preserves the current track, position, transport, and policy state.
-- `POST /session/handoff/{prepare,commit,status,cancel}` — v0.9.0: reserve idle HOUSE, transfer live SMB playback once, and reconcile acknowledgements without replaying a queue replacement.
+- The old v0.9.0 routes `POST /session/handoff/{prepare,commit,status,cancel}` are not in the current source. They return 404, as does `GET /diagnostics`. The historical v0.9.0 section below describes what those routes used to do.
 
 The API does not expose an arbitrary MPD-command passthrough. Queue/library paths are validated as relative paths before being sent to MPD. See [docs/API.md](docs/API.md) for the current contract.
 
@@ -436,7 +447,7 @@ The custom `house-audio-server` should be the single client-facing bridge to tho
 - HOUSE session/control protocol/version identity; home presence itself is established by the direct MPD LAN probe;
 - command acknowledgement, stale-state protection, and shared state updates.
 
-The exact network API/schema is still to be implemented. The architecture is settled enough to proceed with the bridge without further MPD research.
+The client-facing API is the allowlisted HTTP API in [docs/API.md](docs/API.md). The architecture is settled enough to proceed with the bridge without further MPD research.
 
 ## Remaining server-side Phase 1 check
 
@@ -482,6 +493,8 @@ This lifecycle is a recorded requirement only; it is **not implemented yet**.
 - [house-audio-esp32](https://github.com/oolah10293/house-audio-esp32) — ESP32-S3 synchronized renderer nodes
 
 ## Status
+
+What is installed on the Pi is the block at the top of this file. The notes under this heading are the proof record from the early releases. They are not a second statement of the current install.
 
 **The permanent end-to-end house-audio path is now proven through two simultaneously audible, synchronized ESP32-S3 + PCM5102A renderers.** The basic MPD control API, renderer presence (including abrupt hard-power loss), fresh-idle passive-radio auto-start, active-session rejoin, and passive-radio resume-through-Pause behavior are all runtime-proven. The observed radio power-on/rejoin time is about six seconds on the current hardware. Remaining major server work is physical validation of controller/output policy, unattended reboot/startup validation, and reliability diagnosis for occasional few-second single-node dropouts. Persisted runtime default-folder selection is field-proven in v0.7.0. Controller/output presence is deployed in v0.8.0 with baseline checks passing; physical controller transitions remain pending. v0.6.0 provides the first unattended diagnostics capture for that investigation.
 
