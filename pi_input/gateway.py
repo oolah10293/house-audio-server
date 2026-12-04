@@ -103,12 +103,21 @@ class Registry:
             src = self.sources.get(sid)
             if not src or self.clock()-src.last_seen >= ALIVE_SECONDS or number not in src.tracks:
                 raise KeyError('Source not present or track unavailable')
-            return Source(**asdict(src))
+            copied = asdict(src)
+            copied['tracks'] = list(src.tracks)
+            return Source(**copied)
 
 
 class GatewayHandler(BaseHTTPRequestHandler):
     registry: Registry
     protocol_version = 'HTTP/1.1'
+    # Idle limit for the request itself. WAV proxying sets its own timeouts.
+    timeout = 8
+    # Stream WAV bytes as they arrive. The default buffered wfile can hold a
+    # CD header until the buffer fills, which delays MPD's decoder start.
+    wbufsize = 0
+    upstream_timeout = 8
+    downstream_timeout = 8
 
     def send_bytes(self, data: bytes, mime='application/json', code=200):
         self.send_response(code)
@@ -162,14 +171,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.send_bytes(b'Not found', 'text/plain', 404)
 
     def proxy_track(self, source: Source, number: int):
-        connection = http.client.HTTPConnection(source.ip, source.port, timeout=8)
+        connection = http.client.HTTPConnection(
+            source.ip, source.port, timeout=self.upstream_timeout)
         headers_sent = False
         remaining = None
         # An upstream READ CD failure can truncate a fixed-length WAV. Never
         # keep the MPD connection alive after advertising that Content-Length:
         # it could otherwise wait indefinitely for bytes that will never come.
+        # The downstream write timeout bounds a client that stops reading, so
+        # one stuck MPD decoder cannot pin a gateway thread forever.
         self.close_connection = True
         try:
+            self.connection.settimeout(self.downstream_timeout)
             connection.request('GET', f'/track/{number}.wav', headers={'Connection': 'close'})
             upstream = connection.getresponse()
             if upstream.status != 200:
@@ -195,6 +208,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                     source.sourceId, number, remaining)
                         break
                     self.wfile.write(chunk)
+                    self.wfile.flush()
                     remaining -= len(chunk)
         except (OSError, http.client.HTTPException, ValueError) as exc:
             # Once 200 + Content-Length are sent, we cannot send a new 502.

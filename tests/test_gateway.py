@@ -4,6 +4,7 @@ import struct
 import pathlib
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -140,6 +141,48 @@ class Tests(unittest.TestCase):
             self.assertEqual(len(caught.exception.partial), 1024)
         finally:
             conn.close()
+
+    def test_proxy_stalled_upstream_closes_instead_of_hanging(self):
+        class Stall(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/wav')
+                self.send_header('Content-Length', '100000')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                time.sleep(3)
+
+            def log_message(self, *args):
+                pass
+
+        class DaemonServer(ThreadingHTTPServer):
+            daemon_threads = True
+
+        node = DaemonServer(('127.0.0.1', 0), Stall)
+        threading.Thread(target=node.serve_forever, daemon=True).start()
+        handler = self.server.RequestHandlerClass
+        previous = handler.upstream_timeout
+        handler.upstream_timeout = 0.4
+        self.addCleanup(setattr, handler, 'upstream_timeout', previous)
+        self.addCleanup(node.shutdown)
+        self.addCleanup(node.server_close)
+        handler.registry.register({
+            'sourceId': 'cdstall', 'name': 'CD stall', 'kind': 'cd',
+            'port': node.server_port, 'tracks': [1]}, '192.168.1.20')
+        with handler.registry.lock:
+            handler.registry.sources['cdstall'].ip = '127.0.0.1'
+        started = time.monotonic()
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=2)
+        try:
+            conn.request('GET', '/audio/cdstall/1.wav')
+            result = conn.getresponse()
+            self.assertEqual(result.status, 200)
+            self.assertEqual(result.getheader('Connection'), 'close')
+            with self.assertRaises(http.client.IncompleteRead):
+                result.read()
+        finally:
+            conn.close()
+        self.assertLess(time.monotonic() - started, 2.0)
 
     def test_register_http(self):
         code, body = self.request('POST','/register', {'sourceId':'x','name':'CD', 'kind':'cd','tracks':[1]})

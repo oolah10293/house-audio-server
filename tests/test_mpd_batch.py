@@ -94,6 +94,57 @@ class MpdBatchTests(unittest.TestCase):
         peer.close()
 
 
+class SessionReuseTests(unittest.TestCase):
+    def test_open_session_reuses_one_connection_for_later_commands(self):
+        peer = CommandPeer()
+        client = h.MpdClient(host="127.0.0.1", port=peer.port, timeout=2)
+        client.open()
+        try:
+            client.run("ping")
+            version, responses = client.run("status")
+        finally:
+            client.close()
+        self.assertEqual(version, "0.24.4")
+        self.assertEqual(responses[0].lines, [])
+        self.assertEqual(peer.accepts, 1)
+        self.assertEqual(peer.commands, ["ping", "status"])
+        peer.close()
+
+
+class CommandPeer:
+    """One-connection MPD that answers every command with OK."""
+
+    def __init__(self):
+        self.accepts = 0
+        self.commands = []
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
+        self.port = self.listener.getsockname()[1]
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        conn, _ = self.listener.accept()
+        self.accepts += 1
+        with conn:
+            conn.sendall(b"OK MPD 0.24.4\n")
+            stream = conn.makefile("rb", buffering=0)
+            while True:
+                raw = stream.readline()
+                if not raw:
+                    return
+                self.commands.append(raw.decode("utf-8").rstrip("\n"))
+                conn.sendall(b"OK\n")
+
+    def close(self):
+        try:
+            self.listener.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=2)
+
+
 class StartupTimelineTests(unittest.TestCase):
     def test_events_are_monotonic_and_stop_at_observed_stream(self):
         trace = h.StartupTimeline()

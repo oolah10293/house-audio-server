@@ -502,6 +502,10 @@ class MpdClient:
         self.host = host
         self.port = port
         self.timeout = timeout
+        # One optional connection reused by a single caller (policy tick or HTTP
+        # request). Never shared across threads; MPD_WRITE_LOCK still serializes
+        # writers. Cleared on any socket error so the next command reconnects.
+        self._session = None
 
     def _readline(self, stream) -> str:
         raw = stream.readline()
@@ -522,7 +526,54 @@ class MpdClient:
                 raise MpdError(line)
             lines.append(line)
 
+    def open(self) -> None:
+        """Open one MPD connection for the commands that follow. close() releases it."""
+        if self._session is not None:
+            return
+        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        try:
+            sock.settimeout(self.timeout)
+            stream = sock.makefile("rwb", buffering=0)
+            greeting = self._readline(stream)
+            if not greeting.startswith("OK MPD "):
+                raise MpdError(f"Unexpected MPD greeting: {greeting!r}")
+            self._session = (sock, stream, greeting.removeprefix("OK MPD ").strip())
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+
+    def close(self) -> None:
+        session = self._session
+        self._session = None
+        if session is None:
+            return
+        sock, stream, _version = session
+        try:
+            stream.close()
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    def _run_connected(self, sock, stream, version: str, commands: Tuple[str, ...]):
+        sock.settimeout(self.timeout)
+        responses = [self._command_on_stream(stream, command) for command in commands]
+        return version, responses
+
     def run(self, *commands: str) -> Tuple[str, List[MpdResponse]]:
+        if self._session is not None:
+            sock, stream, version = self._session
+            try:
+                return self._run_connected(sock, stream, version, commands)
+            except Exception:
+                # An ACK or a dropped socket must not desynchronize the next command.
+                self.close()
+                raise
         with socket.create_connection(
             (self.host, self.port), timeout=self.timeout
         ) as sock:
@@ -531,11 +582,49 @@ class MpdClient:
             greeting = self._readline(stream)
             if not greeting.startswith("OK MPD "):
                 raise MpdError(f"Unexpected MPD greeting: {greeting!r}")
+            return self._run_connected(
+                sock, stream, greeting.removeprefix("OK MPD ").strip(), commands
+            )
 
-            responses = [
-                self._command_on_stream(stream, command) for command in commands
-            ]
-            return greeting.removeprefix("OK MPD ").strip(), responses
+    def _send_batches(self, sock, stream, commands, max_batch_bytes, on_batch) -> None:
+        overhead = len(b"command_list_begin\ncommand_list_end\n")
+        if max_batch_bytes <= overhead:
+            raise ValueError("MPD command-list byte limit is too small")
+        batch = []
+        size = overhead
+        completed = 0
+
+        def send_batch():
+            nonlocal batch, size, completed
+            if not batch:
+                return
+            payload = ("command_list_begin\n" + "\n".join(batch)
+                       + "\ncommand_list_end\n").encode("utf-8")
+            sock.sendall(payload)
+            while True:
+                line = self._readline(stream)
+                if line == "OK":
+                    break
+                if line.startswith("ACK "):
+                    raise MpdError(line)
+                raise MpdError(f"Unexpected MPD command-list response: {line!r}")
+            completed += len(batch)
+            if on_batch is not None:
+                on_batch(completed, len(commands))
+            batch = []
+            size = overhead
+
+        for command in commands:
+            if "\n" in command or "\r" in command:
+                raise ValueError("MPD command contains a newline")
+            length = len((command + "\n").encode("utf-8"))
+            if length + overhead > max_batch_bytes:
+                raise ValueError("MPD command exceeds command-list byte limit")
+            if batch and size + length > max_batch_bytes:
+                send_batch()
+            batch.append(command)
+            size += length
+        send_batch()
 
     def run_batched(self, *commands: str, max_batch_bytes: int = 65536,
                     on_batch=None) -> None:
@@ -544,12 +633,26 @@ class MpdClient:
         The 64 KiB limit stays comfortably below MPD's configured command-list
         size on typical installations. The next list is not sent before the
         previous one has been acknowledged. No per-song replies are requested.
+        An already-open session is reused so a queue load does not open a
+        second socket beside the caller's status connection.
         """
         if not commands:
             return
-        overhead = len(b"command_list_begin\ncommand_list_end\n")
-        if max_batch_bytes <= overhead:
-            raise ValueError("MPD command-list byte limit is too small")
+        if self._session is not None:
+            sock, stream, _version = self._session
+            sock.settimeout(max(self.timeout, 30.0))
+            try:
+                self._send_batches(sock, stream, commands, max_batch_bytes, on_batch)
+            except Exception:
+                self.close()
+                raise
+            finally:
+                if self._session is not None:
+                    try:
+                        sock.settimeout(self.timeout)
+                    except OSError:
+                        self.close()
+            return
         with socket.create_connection((self.host, self.port), timeout=self.timeout) as sock:
             # A large queue may take longer than one ordinary MPD status request.
             sock.settimeout(max(self.timeout, 30.0))
@@ -557,41 +660,7 @@ class MpdClient:
             greeting = self._readline(stream)
             if not greeting.startswith("OK MPD "):
                 raise MpdError(f"Unexpected MPD greeting: {greeting!r}")
-            batch = []
-            size = overhead
-            completed = 0
-
-            def send_batch():
-                nonlocal batch, size, completed
-                if not batch:
-                    return
-                payload = ("command_list_begin\n" + "\n".join(batch)
-                           + "\ncommand_list_end\n").encode("utf-8")
-                sock.sendall(payload)
-                while True:
-                    line = self._readline(stream)
-                    if line == "OK":
-                        break
-                    if line.startswith("ACK "):
-                        raise MpdError(line)
-                    raise MpdError(f"Unexpected MPD command-list response: {line!r}")
-                completed += len(batch)
-                if on_batch is not None:
-                    on_batch(completed, len(commands))
-                batch = []
-                size = overhead
-
-            for command in commands:
-                if "\n" in command or "\r" in command:
-                    raise ValueError("MPD command contains a newline")
-                length = len((command + "\n").encode("utf-8"))
-                if length + overhead > max_batch_bytes:
-                    raise ValueError("MPD command exceeds command-list byte limit")
-                if batch and size + length > max_batch_bytes:
-                    send_batch()
-                batch.append(command)
-                size += length
-            send_batch()
+            self._send_batches(sock, stream, commands, max_batch_bytes, on_batch)
 
     def command(self, command: str) -> None:
         self.run(command)
@@ -667,6 +736,17 @@ class MpdClient:
         )
         return [normalize_library_entry(record) for record in records]
 
+    def browse_directory(self, path: str):
+        """Status and one directory listing on a single MPD connection."""
+        command = "lsinfo" if not path else f"lsinfo {mpd_quote(path)}"
+        _, responses = self.run("status", command)
+        job = to_int(parse_mpd_fields(responses[0].lines).get("updating_db"))
+        records = parse_mpd_records(
+            responses[1].lines, {"file", "directory", "playlist"}
+        )
+        library = {"updating": job is not None, "jobId": job}
+        return library, [normalize_library_entry(record) for record in records]
+
     def library_status(self):
         _, responses = self.run("status")
         job = to_int(parse_mpd_fields(responses[0].lines).get("updating_db"))
@@ -707,13 +787,18 @@ class MpdClient:
         with MPD_WRITE_LOCK:
             if before_write is not None:
                 before_write()
-            commands = ["clear"]
-            commands.extend(f"add {mpd_quote(track)}" for track in safe_tracks)
+            # Load the queue in bounded command lists. Start playback only after
+            # those adds are acknowledged, so seek still follows play's own OK
+            # rather than racing the decoder inside the add list.
+            self.run_batched(
+                "clear",
+                *(f"add {mpd_quote(track)}" for track in safe_tracks),
+            )
             if play:
-                commands.append(f"play {start_index}")
+                tail = [f"play {start_index}"]
                 if position_seconds > 0:
-                    commands.append(f"seekcur {position_seconds:.3f}")
-            self.run(*commands)
+                    tail.append(f"seekcur {position_seconds:.3f}")
+                self.run(*tail)
             return self.state()
 
 
@@ -1202,6 +1287,10 @@ class RadioPlayback:
         self.pending_station = None
         self.empty_selection = False
         self.ending = False
+        # MPD playlist version last proven to contain this source's URLs.
+        # An unchanged version means the queue files are unchanged, so CD
+        # reconcile can skip playlistinfo on the steady-state poll.
+        self.owned_queue_version = None
         self._reset_retry()
 
     def _reset_retry(self):
@@ -1221,8 +1310,14 @@ class RadioPlayback:
         if self.station.get("kind") == "cd":
             urls = self.station["urls"]
             if state.get("queueLength") != len(urls):
+                self.owned_queue_version = None
                 return False
-            return [row.get("file") for row in mpd.queue()] == urls
+            version = state.get("queueVersion")
+            if version is not None and version == self.owned_queue_version:
+                return True
+            matched = [row.get("file") for row in mpd.queue()] == urls
+            self.owned_queue_version = version if matched and version is not None else None
+            return matched
         if state.get("queueLength") != 1:
             return False
         song = state.get("song") or {}
@@ -1271,6 +1366,7 @@ class RadioPlayback:
         self.pending_station = None
         self.empty_selection = False
         self.ending = False
+        self.owned_queue_version = None
         self._reset_retry()
         if not keep_playlist:
             self.playlist_resume.clear()
@@ -1325,6 +1421,7 @@ class RadioPlayback:
         self.metadata_error = None
         self._name_attempted = None
         self._reset_retry()
+        self.owned_queue_version = None
         try:
             urls = station.get("urls", [station["url"]])
             mpd.run("stop", "clear", "clearerror", "random 0", "repeat 0",
@@ -1408,8 +1505,10 @@ class RadioPlayback:
         # it. Such an attempt is never blindly repeated, even after GET /state.
         bookmark.status = "uncertain"
         try:
-            mpd.run("stop", "clear", "clearerror", "random 0", "repeat 0", "single 0", "consume 0",
-                    *(f"addid {mpd_quote(track)}" for track in saved["tracks"]))
+            mpd.run_batched(
+                "stop", "clear", "clearerror", "random 0", "repeat 0", "single 0", "consume 0",
+                *(f"addid {mpd_quote(track)}" for track in saved["tracks"]),
+            )
             restored = mpd.queue()
             if [row["file"] for row in restored] != saved["tracks"]:
                 raise MpdError("MPD did not retain the complete saved playlist in order")
@@ -1880,9 +1979,15 @@ class PassiveSessionPolicy:
             self.auto_cd.refresh()
         # Keep the state decision and its writes together relative to API writes.
         # A failed MPD command must not kill the policy thread or lose a drain.
+        # One MPD connection covers the whole tick; fakes without open() are unchanged.
+        mpd = self.mpd_factory()
+        opened = False
         try:
             with MPD_WRITE_LOCK:
-                self._tick_locked()
+                if type(mpd) is MpdClient:
+                    mpd.open()
+                    opened = True
+                self._tick_locked(mpd)
         except (OSError, MpdError) as exc:
             STARTUP_TIMELINE.failed(exc)
             # Keep the previous successful sample so a failed departure/pause
@@ -1892,6 +1997,9 @@ class PassiveSessionPolicy:
                     self.radio.history.suspend()
                     self.radio.listening.suspend()
             self._record(f"policy_waiting_for_mpd: {exc}")
+        finally:
+            if opened:
+                mpd.close()
 
     def _complete_final_stop(self, mpd: MpdClient) -> None:
         # Normalize MPD's pause-at-next-track artifact to stopped BEFORE restoring
@@ -1962,40 +2070,50 @@ class PassiveSessionPolicy:
                 self._auto_paused_state = self._session_identity(state)
             self._record("paused_unmuted_controller_output_unavailable")
 
-    def _tick_locked(self) -> None:
+    def _tick_locked(self, mpd) -> None:
         # A process restart ends the old session even if Snapserver is offline
         # or automatic presence policy is disabled. Never infer old pause/drain
         # ownership. New controller registrations are allowed while this retries.
         if self.startup is not None:
-            self.startup.ensure_ready(self.mpd_factory())
+            self.startup.ensure_ready(mpd)
         snap = self.monitor.snapshot()
         presence = self.controllers.snapshot(snap)
         # Inspect CD input identity under the same MPD write lock as all
         # explicit user controls. No heartbeat can override a manual choice.
         if self.auto_cd is not None and self.enabled and self.radio is not None:
-            self.auto_cd.tick(self.mpd_factory(), self.radio, self, presence)
+            self.auto_cd.tick(mpd, self.radio, self, presence)
         if self.radio is not None and self.radio.playlist_resume.status == "uncertain":
             self.radio.listening.suspend()
             if self.enabled and snap.get("reachable") and presence["presentCount"] == 0:
-                self.radio.release(self.mpd_factory(), clear=True)
+                self.radio.release(mpd, clear=True)
                 self._auto_paused_state = None
                 self._record("playlist_restore_abandoned_session_idle")
             else:
                 self._record("playlist_restore_uncertain_explicit_selection_required")
             return
-        if self.radio is not None and self.radio.station is not None:
-            mpd = self.mpd_factory()
-            state = mpd.state()
-            if self.radio.reconcile(mpd, state):
+        # One status read and one reconcile per tick. A second status used to
+        # follow immediately and could not observe a different queue while this
+        # lock was held and no write had run yet.
+        owned = False
+        radio_state = None
+        if self.radio is not None and (
+                self.radio.station is not None or self.radio.pending_station is not None):
+            had_station = self.radio.station is not None
+            radio_state = mpd.state()
+            owned = self.radio.reconcile(mpd, radio_state)
+            if had_station and owned:
                 if self.radio.station.get("kind") != "cd":
-                    self.radio.history.observe(self.radio.station, state, self.radio.intent)
+                    self.radio.history.observe(self.radio.station, radio_state, self.radio.intent)
                 volumes = {c.get("id"): c.get("volumePercent") for c in snap.get("clients", [])}
                 audible = bool(snap.get("reachable")) and any(
                     r["audible"] and not r.get("dependent") and volumes.get(r["rendererId"]) != 0
                     for r in presence["renderers"])
-                saved = any(s["id"] == self.radio.station["id"] for s in self.radio.stations.list())
-                self.radio.listening.observe(self.radio.station if saved else None, state,
-                                             audible, self.radio.intent)
+                saved = self.radio.stations.contains(self.radio.station["id"])
+                self.radio.listening.observe(
+                    self.radio.station if saved else None, radio_state,
+                    audible, self.radio.intent)
+            elif not had_station:
+                self.radio.listening.suspend()
         elif self.radio is not None:
             self.radio.listening.suspend()
         if not self.enabled:
@@ -2016,11 +2134,10 @@ class PassiveSessionPolicy:
         # Preserve the existing passive-only baseline/reconnection behavior.
         controller_session = bool(presence["controllerCount"]
                                   or (previous or {}).get("controllerCount"))
-        mpd = self.mpd_factory()
         passive_arrival = bool(set(presence["passiveIds"]) - set((previous or {}).get("passiveIds", [])))
 
-        if self.radio is not None and self.radio.reconcile(mpd, mpd.state()):
-            self._tick_radio(mpd, presence, passive_arrival)
+        if owned:
+            self._tick_radio(mpd, presence, passive_arrival, radio_state)
             with self._lock:
                 self._previous_present_count = present_count
                 self._previous_presence = presence
@@ -2070,8 +2187,13 @@ class PassiveSessionPolicy:
             self._previous_present_count = present_count
             self._previous_presence = presence
 
-    def _tick_radio(self, mpd, presence, passive_arrival):
+    def _tick_radio(self, mpd, presence, passive_arrival, state):
         radio = self.radio
+
+        def observed_state(changed):
+            # Reuse the pre-write snapshot unless this tick changed transport.
+            return mpd.state() if changed else state
+
         if radio.ending:
             # Finish failed final cleanup before considering a returning node.
             radio.release(mpd, clear=True)
@@ -2084,20 +2206,25 @@ class PassiveSessionPolicy:
             # Keep its saved playlist while no speakers are present; don't
             # stream an entire disc into an inaudible house.
             if presence["presentCount"] == 0:
+                changed = False
                 if radio.intent == "play":
                     radio.pause(mpd, automatic=True)
+                    changed = True
                 self._auto_paused_state = None
-                radio.observe(mpd, mpd.state())
+                radio.observe(mpd, observed_state(changed))
                 return
+            changed = False
             if radio.auto_paused and (passive_arrival or presence["audibleCount"] > 0):
                 radio.resume(mpd, automatic=True)
                 self._record("cd_resumed_audible")
+                changed = True
             elif (radio.intent == "play" and presence["unmutedControllerCount"] > 0
                   and presence["audibleCount"] == 0):
                 radio.pause(mpd, automatic=True)
                 self._record("cd_paused_unmuted_controller_output_unavailable")
+                changed = True
             self._auto_paused_state = None
-            radio.observe(mpd, mpd.state())
+            radio.observe(mpd, observed_state(changed))
             return
         if presence["presentCount"] == 0:
             # A live broadcast has no track boundary. Also handles a stream
@@ -2111,17 +2238,20 @@ class PassiveSessionPolicy:
             self._start_default_session(mpd)
             self._auto_paused_state = None
             return
-        if (not self.cd_eject_pause_active(mpd.state())
+        changed = False
+        if (not self.cd_eject_pause_active(state)
                 and ((passive_arrival and radio.intent == "pause")
                      or (radio.auto_paused and presence["audibleCount"] > 0))):
             radio.resume(mpd, automatic=True)
             self._record("radio_resumed_live")
+            changed = True
         if (radio.intent == "play" and presence["unmutedControllerCount"] > 0
                 and presence["audibleCount"] == 0):
             radio.pause(mpd, automatic=True)
             self._record("radio_paused_unmuted_controller_output_unavailable")
+            changed = True
         self._auto_paused_state = ("radio", radio.station["id"]) if radio.auto_paused else None
-        radio.observe(mpd, mpd.state())
+        radio.observe(mpd, observed_state(changed))
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -2292,8 +2422,15 @@ def bool_field(payload: Dict[str, object], key: str) -> bool:
     return value
 
 
+_PAGE_ASSET_CACHE: Dict[str, object] = {}
+_PAGE_ASSET_LOCK = threading.Lock()
+
+
 class ApiHandler(BaseHTTPRequestHandler):
     server_version = f"HouseAudioServer/{SERVICE_VERSION}"
+    # Drop clients that stall mid-request. Playback work itself does not touch
+    # this socket, so a long queue load is not cut off by this idle limit.
+    timeout = 60
 
     def log_message(self, fmt: str, *args) -> None:
         print(f"{self.address_string()} - {fmt % args}")
@@ -2344,8 +2481,37 @@ class ApiHandler(BaseHTTPRequestHandler):
         return {"service": SERVICE_NAME, "version": SERVICE_VERSION,
                 **SUBWOOFERS.snapshot(snap, presence)}
 
+    def _mpd(self):
+        """One MPD connection for this HTTP request. Test doubles are not opened."""
+        client = getattr(self, "_request_mpd", None)
+        if client is not None:
+            return client
+        client = MpdClient()
+        self._request_mpd = client
+        if type(client) is MpdClient:
+            client.open()
+            self._request_mpd_open = True
+        return client
+
+    def finish(self):
+        try:
+            if getattr(self, "_request_mpd_open", False):
+                self._request_mpd.close()
+                self._request_mpd_open = False
+        finally:
+            super().finish()
+
     def _page_asset(self, filename, content_type):
-        body = (Path(__file__).parent / "web" / filename).read_bytes()
+        path = Path(__file__).parent / "web" / filename
+        stamp = path.stat()
+        key = (stamp.st_mtime_ns, stamp.st_size)
+        with _PAGE_ASSET_LOCK:
+            cached = _PAGE_ASSET_CACHE.get(filename)
+            if cached is None or cached[0] != key:
+                body = path.read_bytes()
+                _PAGE_ASSET_CACHE[filename] = (key, body)
+            else:
+                body = cached[1]
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -2368,7 +2534,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _mpd_state_response(self) -> None:
         snap = SNAPCAST_MONITOR.snapshot()
         with MPD_WRITE_LOCK:
-            mpd = MpdClient()
+            mpd = self._mpd()
             state = mpd.state()
             RADIO.reconcile(mpd, state)
             source = RADIO.snapshot(state)
@@ -2409,15 +2575,14 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self._page_asset(*assets[path])
                 return
             if path == "/api/subwoofers":
-                with MPD_WRITE_LOCK:
-                    result = self._subwoofer_response()
-                self._json(200, result)
+                # Registry and Snapcast snapshots have their own locks. Do not
+                # block Play/Pause on a status read.
+                self._json(200, self._subwoofer_response())
                 return
             demand_match = re.fullmatch(r"/api/subwoofers/([A-Za-z0-9_.:-]+)/demand", path)
             if demand_match:
-                with MPD_WRITE_LOCK:
-                    _, presence = self._subwoofer_presence()
-                    result = SUBWOOFERS.demand(demand_match[1], presence)
+                _, presence = self._subwoofer_presence()
+                result = SUBWOOFERS.demand(demand_match[1], presence)
                 self._json(200, {"service": SERVICE_NAME, "version": SERVICE_VERSION, **result})
                 return
             if path == "/inputs":
@@ -2454,7 +2619,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if path == "/health":
                 snap = SNAPCAST_MONITOR.snapshot()
                 try:
-                    protocol_version = MpdClient().ping()
+                    protocol_version = self._mpd().ping()
                     mpd_status = {
                         "reachable": True,
                         "protocolVersion": protocol_version,
@@ -2510,7 +2675,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/queue":
-                queue = MpdClient().queue()
+                queue = self._mpd().queue()
                 self._json(
                     200,
                     {
@@ -2525,9 +2690,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             if path == "/browse":
                 query = parse_qs(parsed.query, keep_blank_values=True)
                 browse_path = validate_relative_path(query.get("path", [""])[0])
-                mpd = MpdClient()
-                library = mpd.library_status()
-                entries = mpd.browse(browse_path)
+                library, entries = self._mpd().browse_directory(browse_path)
                 self._json(
                     200,
                     {
@@ -2580,15 +2743,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             payload = self._read_json()
 
             if path == "/api/subwoofers":
-                with MPD_WRITE_LOCK:
-                    config = SUBWOOFERS.save(payload, SNAPCAST_MONITOR.snapshot())
+                config = SUBWOOFERS.save(payload, SNAPCAST_MONITOR.snapshot())
                 self._json(200, {"service": SERVICE_NAME, "version": SERVICE_VERSION,
                                  "subwoofer": config})
                 return
             status_match = re.fullmatch(r"/api/subwoofers/([A-Za-z0-9_.:-]+)/status", path)
             if status_match:
-                with MPD_WRITE_LOCK:
-                    status = SUBWOOFERS.report(status_match[1], payload)
+                status = SUBWOOFERS.report(status_match[1], payload)
                 self._json(200, {"service": SERVICE_NAME, "version": SERVICE_VERSION,
                                  "status": status})
                 return
@@ -2640,40 +2801,41 @@ class ApiHandler(BaseHTTPRequestHandler):
                 except InputGatewayError as exc:
                     raise ApiError(409, "input_unavailable", str(exc)) from exc
 
+            # Heartbeats must not wait behind a long MPD queue load or the
+            # 15-second controller lease can expire while the phone is fine.
+            controller_commands = {
+                "/controllers/attach": CONTROLLERS.attach,
+                "/controllers/heartbeat": CONTROLLERS.heartbeat,
+                "/controllers/detach": CONTROLLERS.detach,
+            }
+            if path in controller_commands:
+                result = controller_commands[path](payload)
+                self._json(200, {"service": SERVICE_NAME, "version": SERVICE_VERSION, **result})
+                return
+
+            if path == "/settings":
+                if set(payload) != {"passiveDefaultFolder"}:
+                    raise ApiError(
+                        400, "invalid_request",
+                        "Provide only passiveDefaultFolder",
+                    )
+                settings = PASSIVE_DEFAULT_SETTINGS.set_default_folder(
+                    payload["passiveDefaultFolder"]
+                )
+                self._json(200, {
+                    "service": SERVICE_NAME,
+                    "version": SERVICE_VERSION,
+                    "settings": settings,
+                })
+                return
+
             with MPD_WRITE_LOCK:
                 if path == "/library/update":
                     if set(payload) - {"force"} or type(payload.get("force", False)) is not bool:
                         raise ApiError(400, "invalid_request", "Provide only optional boolean force")
-                    result = LIBRARY_UPDATES.request(MpdClient(), payload.get("force", False))
+                    result = LIBRARY_UPDATES.request(self._mpd(), payload.get("force", False))
                     self._json(200, {"service": SERVICE_NAME, "version": SERVICE_VERSION,
                                      "library": result})
-                    return
-
-                controller_commands = {
-                    "/controllers/attach": CONTROLLERS.attach,
-                    "/controllers/heartbeat": CONTROLLERS.heartbeat,
-                    "/controllers/detach": CONTROLLERS.detach,
-                }
-                if path in controller_commands:
-                    with MPD_WRITE_LOCK:
-                        result = controller_commands[path](payload)
-                    self._json(200, {"service": SERVICE_NAME, "version": SERVICE_VERSION, **result})
-                    return
-
-                if path == "/settings":
-                    if set(payload) != {"passiveDefaultFolder"}:
-                        raise ApiError(
-                            400, "invalid_request",
-                            "Provide only passiveDefaultFolder",
-                        )
-                    settings = PASSIVE_DEFAULT_SETTINGS.set_default_folder(
-                        payload["passiveDefaultFolder"]
-                    )
-                    self._json(200, {
-                        "service": SERVICE_NAME,
-                        "version": SERVICE_VERSION,
-                        "settings": settings,
-                    })
                     return
 
                 if path in {"/play", "/pause", "/stop", "/next", "/previous", "/seek",
@@ -2683,7 +2845,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     # Readiness is monotonic for this process. A pending reset may
                     # not acknowledge a new queue/command and later erase it.
                     MPD_STARTUP.require_ready()
-                mpd = MpdClient()
+                mpd = self._mpd()
 
                 def explicit_transport():
                     PASSIVE_SESSION_POLICY.explicit_transport(mpd)
@@ -2989,9 +3151,19 @@ def main() -> None:
         pass
     finally:
         PASSIVE_SESSION_POLICY._stop.set()
+        SNAPCAST_MONITOR._stop.set()
+        for worker in (PASSIVE_SESSION_POLICY._thread, SNAPCAST_MONITOR._thread):
+            if worker is not None:
+                worker.join(timeout=5)
         server.server_close()
-        with MPD_WRITE_LOCK:
-            RADIO.listening.suspend(flush=True)
+        # Don't block process exit if a tick is stuck inside MPD. A free lock
+        # (the normal case after the worker joins) flushes immediately.
+        if MPD_WRITE_LOCK.acquire(timeout=2):
+            try:
+                RADIO.listening.suspend(flush=True)
+                RADIO.history.flush()
+            finally:
+                MPD_WRITE_LOCK.release()
 
 
 if __name__ == "__main__":
