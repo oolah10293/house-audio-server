@@ -262,6 +262,13 @@ class StationStore:
         with self._lock:
             return copy.deepcopy(self._stations)
 
+    def contains(self, station_id: object) -> bool:
+        """True when this id is bookmarked. Does not copy the station table."""
+        if not isinstance(station_id, str):
+            return False
+        with self._lock:
+            return any(station["id"] == station_id for station in self._stations)
+
     def _index(self, station_id: object) -> int:
         if (not isinstance(station_id, str)
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", station_id)):

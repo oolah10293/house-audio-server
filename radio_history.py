@@ -173,5 +173,12 @@ class RadioHistory:
                 except OSError:
                     pass
 
+    def flush(self):
+        """Persist immediately, including after a recent failed attempt."""
+        if not self.dirty:
+            return
+        self.retry_at = 0.0
+        self._save()
+
     def snapshot(self):
         return {"lastPlayed": copy.deepcopy(self.previous), "persistenceError": self.error}
